@@ -1,0 +1,238 @@
+import os
+import base64
+from pathlib import Path
+from io import BytesIO
+from PIL import Image, ImageOps
+import pandas as pd
+
+# -----------------------------
+# Your folders
+# -----------------------------
+input_folder  = r"C:\Users\Wang Jiaxuan\OneDrive - Singapore University of Technology and Design\Child Friendly\02_Dashboard\datasets-padlet\00_ImageUrlFile\link"
+output_folder = r"C:\Users\Wang Jiaxuan\OneDrive - Singapore University of Technology and Design\Child Friendly\02_Dashboard\datasets-padlet\00_ImageBase64\batch3"
+
+chunk_size = 30000  # max characters per chunk, safe under Power BI/Excel limits
+max_file_size_kb = 400  # Maximum file size in KB
+max_file_size_bytes = max_file_size_kb * 1024
+
+# Ensure output folder exists
+os.makedirs(output_folder, exist_ok=True)
+
+# -----------------------------
+# Functions
+# -----------------------------
+def optimize_image_to_size_limit(img, max_size_bytes, initial_quality=85):
+    """
+    Optimize image to stay under the specified size limit.
+    Preserves original orientation and aspect ratio.
+    Returns the optimized image data as bytes.
+    """
+    # Convert to RGB if needed (for JPEG compatibility)
+    if img.mode in ('RGBA', 'P', 'LA'):
+        img = img.convert('RGB')
+    
+    # Store original dimensions to preserve aspect ratio
+    original_width, original_height = img.size
+    original_aspect_ratio = original_width / original_height
+    
+    print(f"   📐 Original dimensions: {original_width}×{original_height} ({'landscape' if original_width > original_height else 'portrait' if original_height > original_width else 'square'})")
+    
+    # Start with reasonable dimensions and quality
+    current_img = img.copy()
+    quality = initial_quality
+    scale_factor = 1.0
+    
+    # Try different combinations of quality and size reduction
+    for attempt in range(20):  # Maximum 20 attempts to avoid infinite loops
+        buffer = BytesIO()
+        
+        # Resize if scale factor is less than 1, maintaining exact aspect ratio
+        if scale_factor < 1.0:
+            new_width = int(original_width * scale_factor)
+            new_height = int(original_height * scale_factor)
+            
+            # Double-check aspect ratio is maintained (account for integer rounding)
+            if abs((new_width / new_height) - original_aspect_ratio) > 0.01:
+                # Adjust height to maintain exact aspect ratio
+                new_height = int(new_width / original_aspect_ratio)
+            
+            current_img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            print(f"   🔧 Resized to: {new_width}×{new_height} (scale: {scale_factor:.2f})")
+        
+        # Save with current quality
+        current_img.save(buffer, format="JPEG", quality=quality, optimize=True)
+        img_data = buffer.getvalue()
+        
+        # Check if size is acceptable
+        if len(img_data) <= max_size_bytes:
+            final_width, final_height = current_img.size
+            print(f"   ✅ Optimized to {len(img_data)/1024:.1f}KB")
+            print(f"   📏 Final dimensions: {final_width}×{final_height} (quality: {quality})")
+            return img_data
+        
+        # Adjust parameters for next attempt
+        if quality > 50:
+            quality -= 10  # Reduce quality first
+        else:
+            scale_factor *= 0.9  # Then reduce dimensions
+            quality = initial_quality  # Reset quality when scaling down
+        
+        # Safety check for minimum dimensions
+        if scale_factor < 0.1:
+            print(f"   ⚠️ Warning: Reached minimum scale, final size: {len(img_data)/1024:.1f}KB")
+            return img_data
+    
+    print(f"   ⚠️ Warning: Could not optimize to target size, final: {len(img_data)/1024:.1f}KB")
+    return img_data
+
+def resize_and_encode_with_limit(post_number, file_path, output_rows):
+    """
+    Process image with size optimization and convert to base64 chunks.
+    """
+    try:
+        print(f"   📸 Processing Post {post_number}...")
+        
+        # Open and orient image
+        img = Image.open(file_path)
+        img = ImageOps.exif_transpose(img)
+        
+        # Get original file size for comparison
+        original_size = os.path.getsize(file_path)
+        print(f"   📊 Original size: {original_size/1024:.1f}KB, Dimensions: {img.size}")
+        
+        # Optimize image to stay under size limit
+        img_data = optimize_image_to_size_limit(img, max_file_size_bytes)
+        
+        # Encode as base64
+        base64_str = base64.b64encode(img_data).decode("utf-8")
+        base64_full = f"data:image/jpeg;base64,{base64_str}"
+        
+        # Check final base64 size (base64 is ~33% larger than binary)
+        base64_size_kb = len(base64_full.encode('utf-8')) / 1024
+        print(f"   📈 Final base64 size: {base64_size_kb:.1f}KB")
+        
+        # Split into chunks
+        chunks = [base64_full[i:i + chunk_size] for i in range(0, len(base64_full), chunk_size)]
+        for idx, chunk in enumerate(chunks):
+            output_rows.append({
+                "Post number": post_number,
+                "PartIndex": idx,
+                "Base64Chunk": chunk
+            })
+            
+    except Exception as e:
+        print(f"❌ Failed for Post {post_number}: {e}")
+
+def file_to_base64_chunks_with_limit(post_number, file_path, output_rows):
+    """
+    Convert existing file to base64 with size checking (for raw files).
+    """
+    try:
+        file_size = os.path.getsize(file_path)
+        
+        # If file is already under limit, use as-is
+        if file_size <= max_file_size_bytes:
+            with open(file_path, "rb") as f:
+                content = f.read()
+            
+            # Force MIME type to JPEG
+            mime = "image/jpeg"
+            base64_str = base64.b64encode(content).decode('utf-8')
+            base64_full = f"data:{mime};base64,{base64_str}"
+            
+            print(f"   ✅ Post {post_number}: Using original file ({file_size/1024:.1f}KB)")
+        else:
+            # File too large, need to optimize
+            print(f"   🔄 Post {post_number}: Original too large ({file_size/1024:.1f}KB), optimizing...")
+            img = Image.open(file_path)
+            img = ImageOps.exif_transpose(img)
+            
+            img_data = optimize_image_to_size_limit(img, max_file_size_bytes)
+            base64_str = base64.b64encode(img_data).decode('utf-8')
+            base64_full = f"data:image/jpeg;base64,{base64_str}"
+
+        # Split into chunks
+        chunks = [base64_full[i:i + chunk_size] for i in range(0, len(base64_full), chunk_size)]
+        for idx, chunk in enumerate(chunks):
+            output_rows.append({
+                "Post number": post_number,
+                "PartIndex": idx,
+                "Base64Chunk": chunk
+            })
+            
+    except Exception as e:
+        print(f"❌ Failed for Post {post_number}: {e}")
+
+# -----------------------------
+# Main loop
+# -----------------------------
+print(f"🎯 Target size limit: {max_file_size_kb}KB per image")
+print(f"📁 Input folder: {input_folder}")
+print(f"📁 Output folder: {output_folder}")
+
+# Get all Excel files in the input folder
+excel_files = [f for f in os.listdir(input_folder) if f.lower().endswith((".xlsx", ".xls"))]
+
+if not excel_files:
+    print("❌ No Excel files found in the input folder!")
+    exit()
+
+print(f"📋 Found {len(excel_files)} Excel files to process:")
+for i, file in enumerate(excel_files, 1):
+    print(f"   {i}. {file}")
+
+# Process each Excel file
+for file_idx, file in enumerate(excel_files, 1):
+    input_file = os.path.join(input_folder, file)
+    print(f"\n{'='*60}")
+    print(f"📘 Processing file {file_idx}/{len(excel_files)}: {file}")
+    print(f"{'='*60}")
+
+    try:
+        df = pd.read_excel(input_file)
+        print(f"📊 Loaded Excel file with {len(df)} rows")
+
+        # Check required columns
+        if not {"Post number", "ImageURL"}.issubset(df.columns):
+            print(f"❌ Skipped {file}: missing required columns")
+            print(f"   Available columns: {list(df.columns)}")
+            continue
+
+        output_rows = []
+        total_images = len(df)
+        successful_images = 0
+        failed_images = 0
+
+        # Process each row with size optimization
+        for idx, row in df.iterrows():
+            print(f"\n🔄 Processing image {idx + 1}/{total_images} in file {file_idx}/{len(excel_files)}")
+            try:
+                resize_and_encode_with_limit(row['Post number'], row['ImageURL'], output_rows)
+                successful_images += 1
+            except Exception as e:
+                print(f"❌ Failed to process row {idx + 1}: {e}")
+                failed_images += 1
+
+        # Save to Excel (one per input file)
+        out_name = os.path.splitext(file)[0] + "_base64_optimized.xlsx"
+        output_file = os.path.join(output_folder, out_name)
+
+        if output_rows:
+            output_df = pd.DataFrame(output_rows)
+            output_df.to_excel(output_file, index=False)
+
+            print(f"\n✅ File {file_idx}/{len(excel_files)} completed!")
+            print(f"📁 Output saved to: {out_name}")
+            print(f"📊 Results: {successful_images} successful, {failed_images} failed, {len(output_rows)} total chunks")
+        else:
+            print(f"\n⚠️ No data to save for {file} (all images failed)")
+
+    except Exception as e:
+        print(f"❌ Failed to process file {file}: {e}")
+        continue
+
+print(f"\n{'='*60}")
+print("🎉 All files processing complete!")
+print(f"📁 Processed {len(excel_files)} Excel files")
+print(f"💾 Check output folder: {output_folder}")
+print(f"{'='*60}")
